@@ -2,18 +2,18 @@
 
 Камера и редактор фотографий с плёночными эффектами для Android, Windows и macOS. Написано на Rust и egui.
 
-**Windows 0.6.3 · Android 0.6.1 · macOS 0.6.0**
+**Windows 0.6.4 · Android 0.6.1 · macOS 0.6.0**
 
 ## Скачать APK и ZIP
 
 | Система | Архив |
 | --- | --- |
 | Android 8.0+ · ARM64 | [Rust-Cam-0.6.1.apk](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.1/Rust-Cam-0.6.1.apk) |
-| Windows x64 · 0.6.3 | [RustCam-Studio-Windows-x64.zip](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.3/RustCam-Studio-Windows-x64.zip) |
+| Windows x64 · 0.6.4 | [RustCam-Studio-Windows-x64.zip](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.4/RustCam-Studio-Windows-x64.zip) |
 | macOS 11+ — Intel и Apple Silicon | [RustCam-Studio-macOS-universal.zip](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.0/RustCam-Studio-macOS-universal.zip) |
-| Исходный код с ресурсами и лицензиями | [RustCam-Studio-source.zip](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.3/RustCam-Studio-source.zip) |
+| Исходный код с ресурсами и лицензиями | [RustCam-Studio-source.zip](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.4/RustCam-Studio-source.zip) |
 
-[Все релизы](https://github.com/Y-NYM/rust-cam-studio/releases) · [SHA-256 Windows 0.6.3 и исходников](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.3/SHA256SUMS.txt) · [SHA-256 Android](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.1/SHA256SUMS.txt) · [SHA-256 macOS](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.0/SHA256SUMS.txt)
+[Все релизы](https://github.com/Y-NYM/rust-cam-studio/releases) · [SHA-256 Windows 0.6.4 и исходников](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.4/SHA256SUMS.txt) · [SHA-256 Android](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.1/SHA256SUMS.txt) · [SHA-256 macOS](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.0/SHA256SUMS.txt)
 
 Для готовых сборок установка Rust не нужна. Полный проект с кодом, ресурсами
 и лицензиями находится в отдельном архиве исходников в Releases. В основной
@@ -22,6 +22,9 @@
 
 ## Исправления и обновления
 
+- Windows 0.6.4 исправляет экспокоррекцию в ступенях EV и маски Slide P,
+  PAF, D Slide и Fisheye. В 135 NE три отдельных снимка заполняют плёнку
+  сверху вниз. Готовый JPEG сохраняется после третьего кадра.
 - Windows 0.6.3 добавляет новый фирменный значок Rust Cam Studio для окна,
   исполняемого файла и ярлыков.
 - Windows 0.6.2 перерабатывает запуск веб-камеры и подбор формата. Предпросмотр
