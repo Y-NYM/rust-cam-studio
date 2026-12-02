@@ -1,9 +1,9 @@
 # Rust Cam Studio для Windows и macOS
 
-- [Windows x64 0.6.2](https://github.com/Y-NYM/rust-cam-studio/releases/tag/v0.6.2)
+- [Windows x64 0.6.3](https://github.com/Y-NYM/rust-cam-studio/releases/tag/v0.6.3)
 - [macOS Universal 0.6.0](https://github.com/Y-NYM/rust-cam-studio/releases/tag/v0.6.0)
 
-## Камера в Windows 0.6.2
+## Камера в Windows
 
 Откройте `RustCamStudio.exe` и включите камеру. Пробел, Enter и кнопка
 «Сделать снимок» сохраняют JPEG с текущим эффектом. Сразу после снимка
@@ -15,7 +15,7 @@ Windows использует Media Foundation с автоматическим п
 
 ## Сборка из исходников
 
-Распакуйте [архив исходников с ресурсами](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.2/RustCam-Studio-source.zip).
+Распакуйте [архив исходников с ресурсами](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.3/RustCam-Studio-source.zip).
 
 - Windows: `powershell -ExecutionPolicy Bypass -File .\build-windows.ps1`
 - macOS: `bash build-macos.sh` с Rust и Xcode Command Line Tools
