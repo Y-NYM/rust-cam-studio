@@ -1,34 +1,31 @@
-# Rust Cam Studio 0.5.1
+# Rust Cam Studio для Windows и macOS
 
-Нативный интерфейс Windows/macOS для общей обработки Rust Cam.
-Android-интерфейс сохранён отдельно по cfg(target_os="android").
+- [Windows x64 0.6.2](https://github.com/Y-NYM/rust-cam-studio/releases/tag/v0.6.2)
+- [macOS Universal 0.6.0](https://github.com/Y-NYM/rust-cam-studio/releases/tag/v0.6.0)
 
-Desktop: большое изменяемое окно, каталог камер и поиск, фоновые превью,
-EV/WB/насыщенность/зерно, кадрирование, правильная композиция Inst-рамок,
-JPEG/PNG, двойная экспозиция двух импортов, история файлов, нативные диалоги,
-перетаскивание, Ctrl/Cmd+O/S и Shift+S, съёмка по Enter, одинаковая зеркальность превью/экспорта. Установка Windows и ярлыков: desktop/install-windows.ps1 -Executable <путь к EXE>. Веб-камера использует Media Foundation /
-AVFoundation через nokhwa. Запись видео остаётся Android-функцией.
+## Камера в Windows 0.6.2
 
-Сборка Windows: powershell -ExecutionPolicy Bypass -File build-windows.ps1
-Сборка на Mac: bash build-macos.sh (Rust и Xcode Command Line Tools).
-Сборка Android: powershell -ExecutionPolicy Bypass -File build-apk.ps1
-Для Android нужен прежний signing/dazz-local.keystore; ключ не входит в архив.
-Android cdylib теперь создаётся явным cargo rustc --crate-type cdylib.
-Тесты: cargo test -p dazz-core -p dazzcam --lib --locked
+Откройте `RustCamStudio.exe` и включите камеру. Пробел, Enter и кнопка
+«Сделать снимок» сохраняют JPEG с текущим эффектом. Сразу после снимка
+можно продолжить съёмку. Папка по умолчанию — «Загрузки / Rust Cam».
+В настройках доступны выбор папки и её открытие в Проводнике.
 
-Командный экспорт: RustCamStudio.exe --render input.jpg --output result.png --camera instsqc
-Исходное разрешение доступно в GUI; PNG без потерь, JPEG quality 94.
-Original на desktop нейтрален до ручной коррекции, импорт не грейдится повторно.
+Windows использует Media Foundation с автоматическим подбором режима камеры.
+Живой предпросмотр обрабатывается в фоне. Запись видео доступна в Android.
 
-Windows проверен запуском настоящего GUI в трёх размерах/состояниях через
-снимки renderer и отдельными запусками бинарника для JPEG/PNG.
-Сервис управления окнами не отвечал, поэтому ручные щелчки системных диалогов
-не подтверждены. Камера HP Wide Vision HD проверена на Windows: поток 1280×720, остановка, повторное включение и сохранение снимка через Enter. Добавлен выбор зеркальности, единый для превью и экспорта.
-macOS: Universal2 arm64+x86_64, SDK 11.3, deployment target 11.0,
-ad-hoc подпись и проверка rcodesign. Запуск на Mac не проверен.
-Нет Developer ID / Apple notarization. Для публичной подписанной поставки
-нужны данные владельца; текущая сборка локальная.
+## Сборка из исходников
 
-Все числовые рецепты плёнок, WB и blend 50/50 приближённые. Jitter использует
-chroma/scanlines, Halation — bloom, точные Dazz-операции не восстановлены.
-UI не отправляет фото в сеть. Прежние ограничения Android — в Build-report.txt.
+Распакуйте [архив исходников с ресурсами](https://github.com/Y-NYM/rust-cam-studio/releases/download/v0.6.2/RustCam-Studio-source.zip).
+
+- Windows: `powershell -ExecutionPolicy Bypass -File .\build-windows.ps1`
+- macOS: `bash build-macos.sh` с Rust и Xcode Command Line Tools
+- Тесты: `cargo test -p dazz-core -p dazzcam --lib --locked`
+
+Командный экспорт: `RustCamStudio.exe --render input.jpg --output result.png --camera instsqc`.
+
+## Проверка
+
+На Windows 11 проверены запуск и повторное включение HP Wide Vision HD Camera,
+съёмка по обеим клавишам и экспорт JPEG/PNG. Windows 10 ещё требует проверки.
+Архив macOS 0.6.0 имеет ad-hoc подпись. Запуск приложения на физическом Mac
+ещё не проверялся.
