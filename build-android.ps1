@@ -39,13 +39,13 @@ try {
     Run-Checked (Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe') @('--strip-unneeded',$library)
     Run-Checked 'python' @((Join-Path $root 'android\package_apk.py'),(Join-Path $work 'resources.apk'),(Join-Path $work 'dex\classes.dex'),$library,(Join-Path $work 'unsigned.apk'))
     Run-Checked (Join-Path $tools 'zipalign.exe') @('-f','-P','16','4',(Join-Path $work 'unsigned.apk'),(Join-Path $work 'aligned.apk'))
-    $signing=Join-Path $root 'signing';New-Item -ItemType Directory -Path $signing -Force | Out-Null
-    $key=Join-Path $signing 'dazz-local.keystore'
+    $key=if ($env:RUSTCAM_KEYSTORE) {$env:RUSTCAM_KEYSTORE} else {Join-Path $root 'signing\dazz-local.keystore'}
     if (!(Test-Path -LiteralPath $key)) { throw "Existing signing key required at $key. Restore the original key; a new key cannot update existing installations." }
     if (!$env:RUSTCAM_KEYSTORE_PASSWORD) {throw 'Set RUSTCAM_KEYSTORE_PASSWORD before signing'}
     if (!$env:RUSTCAM_KEY_PASSWORD) {$env:RUSTCAM_KEY_PASSWORD=$env:RUSTCAM_KEYSTORE_PASSWORD}
     $apk=Join-Path $deliverables 'Dazz-Rust-Android.apk' 
-    Run-Checked (Join-Path $tools 'apksigner.bat') @('sign','--ks',$key,'--ks-key-alias','dazz-local','--ks-pass','env:RUSTCAM_KEYSTORE_PASSWORD','--key-pass','env:RUSTCAM_KEY_PASSWORD','--out',$apk,(Join-Path $work 'aligned.apk'))
+    $alias=if ($env:RUSTCAM_KEY_ALIAS) {$env:RUSTCAM_KEY_ALIAS} else {'dazz-local'}
+    Run-Checked (Join-Path $tools 'apksigner.bat') @('sign','--ks',$key,'--ks-key-alias',$alias,'--ks-pass','env:RUSTCAM_KEYSTORE_PASSWORD','--key-pass','env:RUSTCAM_KEY_PASSWORD','--out',$apk,(Join-Path $work 'aligned.apk'))
     Run-Checked (Join-Path $tools 'apksigner.bat') @('verify','--verbose',$apk)
     Write-Output "APK: $apk"
 } finally { Pop-Location }

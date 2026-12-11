@@ -17,12 +17,14 @@ public final class OrientationInstrumentation extends Instrumentation {
     interface Action{void run() throws Exception;}
     void main(Action a){runOnMainSync(()->{try{a.run();}catch(Exception e){throw new RuntimeException(e);}});}
     Object engine(Activity a,Object old) throws Exception {
-        for(int i=0;i<120;i++){Object e=get(a,"engine");if(e!=null && e!=old && get(e,"previewBytes")!=null)return e;SystemClock.sleep(250);}throw new AssertionError("No new camera frame");
+        for(int i=0;i<120;i++){Object e=get(a,"engine");if(e!=null && e!=old && get(e,"readback")!=null)return e;SystemClock.sleep(250);}throw new AssertionError("No new camera frame");
     }
     void preview(Activity a,Object e,String name,File out) throws Exception {
         CountDownLatch ready=new CountDownLatch(1);
         ((Handler)get(e,"handler")).post(()->{try{
-            byte[] b=(byte[])get(e,"previewBytes");float aspect=(Float)get(e,"aspect");int w=aspect>=1?480:360,h=Math.max(32,Math.min(1200,(int)(w/aspect)));
+            ByteBuffer buffer=((ByteBuffer)get(e,"readback")).duplicate();
+            buffer.clear();byte[] b=new byte[buffer.remaining()];buffer.get(b);
+            float aspect=(Float)get(e,"aspect");int w=aspect>=1?480:360,h=Math.max(32,Math.min(1200,(int)(w/aspect)));
             try(OutputStream f=new FileOutputStream(new File(out,name+".rgba"))){f.write(b);}
             try(java.io.Writer f=new FileWriter(new File(out,name+".json"))){f.write("{\"width\":"+w+",\"height\":"+h+"}");}
         }catch(Exception ex){throw new RuntimeException(ex);}finally{ready.countDown();}});

@@ -41,7 +41,14 @@ impl DazzApp {
                 p.rect_filled(Rect::from_center_size(pos2(px,y),vec2(9.0*s,20.0*s)),CornerRadius::same((4.0*s) as u8),WHITE);
                 p.text(pos2(px,y-20.0*s),Align2::CENTER_BOTTOM,format!("{:+.1}",self.ev),FontId::proportional(11.0*s),WHITE);
                 let response=ui.interact(r.expand2(vec2(0.0,10.0*s)),Id::unique("ev-slider"),Sense::click_and_drag());
-                if response.clicked()||response.dragged() {if let Some(point)=response.interact_pointer_pos() {self.ev=((point.x-r.left())/r.width()*12.0-6.0).clamp(-6.0,6.0);self.ev_auto=false;changed=true;}}
+                if response.clicked() || response.dragged() {
+                    if let Some(point) = response.interact_pointer_pos() {
+                        let ev = ((point.x - r.left()) / r.width() * 12.0 - 6.0).clamp(-6.0, 6.0);
+                        changed |= ev != self.ev || self.ev_auto;
+                        self.ev = ev;
+                        self.ev_auto = false;
+                    }
+                }
             }
             Panel::Focal => {
                 for (i,option) in self.focal_options().into_iter().enumerate() {
@@ -67,7 +74,14 @@ impl DazzApp {
                 p.circle_stroke(pos2(r.left()+u*r.width(),r.top()+v*r.height()),5.0*s,Stroke::new(2.0*s,WHITE));
                 p.text(r.center_top()-vec2(0.0,6.0*s),Align2::CENTER_BOTTOM,format!("{:.0}K  {:+.0}",self.wb_temp,self.wb_tint),FontId::proportional(10.0*s),WHITE);
                 let response=ui.interact(r,Id::unique("wb-gradient"),Sense::click_and_drag());
-                if response.clicked()||response.dragged() {if let Some(point)=response.interact_pointer_pos() {(self.wb_temp,self.wb_tint)=wb_from_uv((point.x-r.left())/r.width(),(point.y-r.top())/r.height());self.wb_preset=WbPreset::Manual;changed=true;}}
+                if response.clicked() || response.dragged() {
+                    if let Some(point) = response.interact_pointer_pos() {
+                        let wb = wb_from_uv((point.x-r.left())/r.width(), (point.y-r.top())/r.height());
+                        changed |= wb != (self.wb_temp, self.wb_tint) || self.wb_preset != WbPreset::Manual;
+                        (self.wb_temp, self.wb_tint) = wb;
+                        self.wb_preset = WbPreset::Manual;
+                    }
+                }
                 for (i,(label,preset)) in [("A",WbPreset::Auto),("☀",WbPreset::Daylight),("◉",WbPreset::Tungsten)].into_iter().enumerate() {
                     if button(ui,Rect::from_center_size(pos2(x+(232.0+i as f32*42.0)*s,y),vec2(33.0*s,33.0*s)),("wb-preset",i),label,self.wb_preset==preset,s) {
                         self.wb_preset=preset;
@@ -86,7 +100,12 @@ impl DazzApp {
             }
             _ => {}
         }
-        if changed {self.invalidate_render(&ctx);self.save_settings();}
+        if changed {
+            self.invalidate_render(&ctx);
+            // Update the preview immediately, but coalesce settings.txt writes
+            // while the finger moves. The UI flushes on release or inactivity.
+            self.settings_save_at = Some(now + 0.25);
+        }
     }
 
     pub(super) fn reference_menu(&mut self,ui:&mut Ui,vf:Rect,s:f32,now:f64) {

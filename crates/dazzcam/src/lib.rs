@@ -175,6 +175,30 @@ struct GalleryItem {
     video: Option<PathBuf>,
 }
 
+/// The MP4 is the actual gallery item. Its JPEG is an optional sidecar and
+/// may be written later, or be absent when the device cannot extract a frame.
+fn gallery_items(files: impl IntoIterator<Item = (PathBuf, SystemTime, u64)>) -> Vec<GalleryItem> {
+    let mut by_stem = HashMap::new();
+    for (path, modified, len) in files {
+        if len == 0 { continue; }
+        let Some(ext) = path.extension() else { continue; };
+        let video = ext.eq_ignore_ascii_case("mp4");
+        if !video && !ext.eq_ignore_ascii_case("jpg") { continue; }
+        let (time, item) = by_stem.entry(path.with_extension("")).or_insert_with(|| {
+            (modified, GalleryItem { tex: None, path: None, video: None })
+        });
+        if video {
+            *time = modified;
+            item.video = Some(path);
+        } else {
+            item.path = Some(path);
+        }
+    }
+    let mut items: Vec<_> = by_stem.into_iter().collect();
+    items.sort_unstable_by(|(a, (ta, _)), (b, (tb, _))| tb.cmp(ta).then_with(|| b.cmp(a)));
+    items.into_iter().map(|(_, (_, item))| item).collect()
+}
+
 enum WorkResult {
     Imported(Result<RgbaImage, String>),
     Shot(Result<(RgbaImage, Option<PathBuf>, Option<String>), String>),
@@ -242,6 +266,8 @@ pub struct DazzApp {
     camera_order: Vec<String>,
     camera_options: HashMap<String, CameraOptions>,
     saved: SavedState,
+    settings_save_at: Option<f64>,
+    pinch_mm: Option<f32>,
     render_rev: u64,
 
     samples: Vec<Arc<RgbaImage>>,
@@ -288,11 +314,15 @@ impl DazzApp {
         install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
-        let samples = load_samples();
-        let source = samples
-            .first()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(placeholder_image()));
+        // Android always starts with the live camera. Its import button opens
+        // the document picker, so it never needs the six decoded demo images.
+        let (samples, source) = if cfg!(target_os = "android") {
+            (Vec::new(), Arc::new(RgbaImage::new(1, 1)))
+        } else {
+            let samples = load_samples();
+            let source = samples.first().cloned().unwrap_or_else(|| Arc::new(placeholder_image()));
+            (samples, source)
+        };
 
         let saved = data_dir
             .as_ref()
@@ -361,6 +391,8 @@ impl DazzApp {
             camera_order: Vec::new(),
             camera_options: HashMap::new(),
             saved: saved.clone(),
+            settings_save_at: None,
+            pinch_mm: None,
             render_rev: 0,
 
             samples,
@@ -453,7 +485,7 @@ impl DazzApp {
         }
         #[cfg(target_os = "android")]
         {
-            if let Err(e) = android::init() {
+            if let Err(e) = android::init(&cc.egui_ctx) {
                 app.toast(e, 0.0);
             }
             app.sync_film();
@@ -561,7 +593,8 @@ impl DazzApp {
     fn refresh_lens_info(&mut self) {
         #[cfg(target_os = "android")]
         if let Some(info) = android::lens_info() {
-            if info.base_equiv > 1.0 && ((info.base_equiv - self.lens_info.base_equiv).abs() > 0.05
+            if info.base_equiv > 1.0 && (self.preview.is_none()
+                || (info.base_equiv - self.lens_info.base_equiv).abs() > 0.05
                 || (info.max_zoom - self.lens_info.max_zoom).abs() > 0.05) {
                 self.lens_info = info;
                 self.update_zoom_from_focal();
@@ -574,6 +607,7 @@ impl DazzApp {
     }
 
     fn save_settings(&mut self) {
+        self.settings_save_at = None;
         let Some(dir) = &self.data_dir else { return };
         self.saved.set("selected", self.profile().key);
         self.saved.set("ratio", self.ratio.index());
@@ -936,7 +970,7 @@ impl DazzApp {
                     FontId::new(64.0 * s, self.vcr.clone()),
                     Color32::from_white_alpha(220),
                 );
-                ctx.request_repaint();
+                ctx.request_repaint_after_secs((left - f64::from(secs - 1)).max(0.001) as f32);
             }
         }
 
@@ -961,7 +995,7 @@ impl DazzApp {
                     Color32::from_black_alpha((225.0 * alpha) as u8),
                 );
                 p.galley(rect.center() - galley.size() * 0.5, galley, color);
-                ctx.request_repaint();
+                ctx.request_repaint_after_secs(((t.until - now - 0.5).max(1.0 / 30.0)) as f32);
             } else {
                 self.toast = None;
             }
@@ -1061,10 +1095,11 @@ impl DazzApp {
         if response.hovered(){self.gallery_scroll-=ui.input(|i|i.smooth_scroll_delta.y);}
         self.gallery_scroll=self.gallery_scroll.clamp(0.0,maximum);
         let first=((self.gallery_scroll/(cell+pad)) as usize)*3;
-        for i in first..(first+15).min(self.gallery.len()){self.load_gallery_thumb(i,ctx);}
+        let end = (first + ((area.height()/(cell+pad)).ceil() as usize + 1)*cols).min(self.gallery.len());
+        for i in first..end { self.load_gallery_thumb(i,ctx); }
         let p=p.with_clip_rect(area);
         let mut clicked = None;
-        for (i, item) in self.gallery.iter().enumerate() {
+        for (i, item) in self.gallery.iter().enumerate().take(end).skip(first) {
             let row = i / cols;
             let col = i % cols;
             let rect = Rect::from_min_size(
@@ -1222,6 +1257,9 @@ impl DazzApp {
         self.preview_key = None;
         #[cfg(target_os = "android")]
         {
+            // The imported full-size photo is no longer reachable from the UI.
+            self.source = Arc::new(RgbaImage::new(1, 1));
+            let _ = android::frame();
             android::editing(false);
             self.sync_film();
         }
@@ -1325,7 +1363,13 @@ impl DazzApp {
         #[cfg(target_os="android")]
         {
             for event in android::poll(){match event{
-                android::Event::Photo(bytes,front)=>{self.start_shot(ShotInput::Encoded(bytes,front),ctx);}
+                android::Event::Photo(bytes, front, hardware_ev) => {
+                    if let Some((profile, ..)) = self.pending.as_mut() {
+                        profile.grade.exposure_ev =
+                            remaining_ev(profile.grade.exposure_ev, hardware_ev);
+                    }
+                    self.start_shot(ShotInput::Encoded(bytes, front), ctx);
+                }
                 android::Event::PhotoFailed=>{if self.pending.take().is_some(){self.busy=false;self.toast("Capture interrupted - try again",now);}}
                 android::Event::Imported(bytes)=>{
                     let profile=self.adjusted_profile();
@@ -1348,13 +1392,52 @@ impl DazzApp {
                 }
                 android::Event::Error(message)=>{self.toast(message,now);}
                 android::Event::Recording(active)=>{self.recording_pending=false;if active && !self.recording{self.recording_since=now;}self.recording=active;}
-                android::Event::Video(path,thumbnail)=>{self.recording=false;self.reload_gallery(ctx);self.toast(if thumbnail.as_os_str().is_empty(){format!("VIDEO SAVED: {}",path.file_name().unwrap_or_default().to_string_lossy())}else{"VIDEO SAVED".into()},now);}
+                // Gallery publication can finish after the next recording starts.
+                // Only Event::Recording is authoritative for the shutter and timer.
+                android::Event::Video(path, thumbnail) => {
+                    let private = thumbnail.as_os_str().is_empty();
+                    let thumbnail = (!private && thumbnail.is_file())
+                        .then_some(thumbnail);
+                    // The user may have opened the gallery while the thumbnail
+                    // was being extracted. Update that row instead of duplicating it.
+                    let index = if let Some(index) = self.gallery.iter().position(|item| item.video.as_ref() == Some(&path)) {
+                        let item = &mut self.gallery[index];
+                        if thumbnail.is_some() {
+                            item.path = thumbnail;
+                            item.tex = None;
+                        }
+                        index
+                    } else {
+                        if let Some(viewer) = &mut self.viewer { *viewer += 1; }
+                        self.gallery.insert(0, GalleryItem { tex: None, path: thumbnail, video: Some(path) });
+                        0
+                    };
+                    if index == 0 {
+                        self.load_gallery_thumb(0, ctx);
+                        self.shot_tex = self.gallery[0].tex.clone();
+                    }
+                    if private {
+                        // Keep the publication error from the Java worker visible.
+                        if self.toast.as_ref().is_none_or(|toast| toast.until <= now) {
+                            self.toast("VIDEO SAVED IN APP", now);
+                        }
+                    } else {
+                        self.toast("VIDEO SAVED", now);
+                    }
+                }
                 android::Event::Back=>self.handle_back(ctx),
             }}
-            if self.live {if let Some(image)=android::frame(){let color=egui::ColorImage::from_rgba_unmultiplied([image.width() as usize,image.height() as usize],image.as_raw());if let Some(tex)=self.preview.as_mut(){tex.set(color,TextureOptions::LINEAR);}else{self.preview=Some(ctx.load_texture("live-camera",color,TextureOptions::LINEAR));}}}
-            self.level_roll = android::roll();
-            if self.live {
-                self.refresh_lens_info();
+            if self.live && !self.darkroom_open {
+                if let Some(color) = android::frame() {
+                    if let Some(tex) = self.preview.as_mut() {
+                        tex.set(color, TextureOptions::LINEAR);
+                    } else {
+                        // Lens characteristics are stable for this camera session.
+                        self.refresh_lens_info();
+                        self.preview = Some(ctx.load_texture("live-camera", color, TextureOptions::LINEAR));
+                    }
+                }
+                if self.level_on { self.level_roll = android::roll(); }
             }
         }
         while let Ok(result)=self.work_rx.try_recv(){
@@ -1402,14 +1485,24 @@ impl DazzApp {
     }
     fn reload_gallery(&mut self,ctx:&egui::Context){
         let Ok(entries)=std::fs::read_dir(self.output_dir())else{return;};
-        let mut paths:Vec<_>=entries.filter_map(Result::ok).map(|e|e.path()).filter(|p|p.extension().is_some_and(|e|e.to_string_lossy().eq_ignore_ascii_case("jpg"))).collect();
-        paths.sort_by_key(|p|std::cmp::Reverse(std::fs::metadata(p).and_then(|m|m.modified()).unwrap_or(UNIX_EPOCH)));
-        self.gallery=paths.into_iter().map(|path|{let movie=path.with_extension("mp4");GalleryItem{tex:None,path:Some(path),video:if movie.is_file(){Some(movie)}else{None}}}).collect();
+        self.gallery = gallery_items(entries.filter_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then(|| (entry.path(), meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
+        }));
         self.load_gallery_thumb(0,ctx);self.shot_tex=self.gallery.first().and_then(|i|i.tex.clone());
     }
     fn load_gallery_thumb(&mut self,index:usize,ctx:&egui::Context){
         let Some(item)=self.gallery.get_mut(index)else{return;};if item.tex.is_some(){return;}
-        if let Some(path)=&item.path {if let Ok(image)=image::open(path){let small=thumbnail(&image.to_rgba8());item.tex=Some(ctx.load_texture(format!("gallery-{index}"),egui::ColorImage::from_rgba_unmultiplied([small.width() as usize,small.height() as usize],small.as_raw()),TextureOptions::LINEAR));}}
+        let color = if let Some(image) = item.path.as_ref().and_then(|path| image::open(path).ok()) {
+            let small = thumbnail(&image.into_rgba8());
+            egui::ColorImage::from_rgba_unmultiplied([small.width() as usize,small.height() as usize],small.as_raw())
+        } else {
+            // Keep the playback target usable and avoid retrying a failed
+            // decode on every UI frame. The grid draws PLAY over this tile.
+            egui::ColorImage::filled([1, 1], Color32::from_gray(38))
+        };
+        item.tex = Some(ctx.load_texture(format!("gallery-{index}"), color, TextureOptions::LINEAR));
     }
     fn invalidate_render(&mut self, ctx: &egui::Context) {
         if !self.film_strip_active() {
@@ -1474,7 +1567,11 @@ fn thumbnail(image:&RgbaImage)->RgbaImage{
 }
 
 impl eframe::App for DazzApp {
-    fn on_exit(&mut self,_gl:Option<&eframe::glow::Context>){self.save_settings();}
+    fn on_exit(&mut self,_gl:Option<&eframe::glow::Context>){
+        #[cfg(target_os = "android")]
+        android::clear_ui();
+        self.save_settings();
+    }
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 1.0]
     }
@@ -1488,9 +1585,41 @@ impl eframe::App for DazzApp {
         self.poll_media(&ctx);
         self.ensure_preview(&ctx);
         self.draw(ui);
-        if self.live || self.busy || self.recording {ctx.request_repaint_after(std::time::Duration::from_millis(70));}
+        if let Some(at) = self.settings_save_at {
+            let (now, held) = ctx.input(|i| (i.time, i.pointer.any_down() || i.multi_touch().is_some()));
+            if !held || now >= at {
+                self.save_settings();
+            } else {
+                ctx.request_repaint_after_secs((at - now) as f32);
+            }
+        }
+        // Frames and JNI callbacks wake egui. Keep a low-frequency fallback
+        // for stalled camera streams, permission changes and recording time.
+        if (self.live && !self.darkroom_open) || self.busy || self.recording_pending {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         }
     }
+}
+
+/// The camera shader outputs opaque RGBA. Copy bottom-up GL rows straight
+/// into egui's top-down texture in one pass, without a second full-size image.
+#[cfg(any(target_os = "android", test))]
+fn preview_from_gl(size: [usize; 2], rgba: &[u8]) -> egui::ColorImage {
+    let mut pixels = Vec::with_capacity(size[0] * size[1]);
+    for row in rgba.rchunks_exact(size[0] * 4) {
+        pixels.extend(row.chunks_exact(4).map(|p| {
+            Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])
+        }));
+    }
+    egui::ColorImage::new(size, pixels)
+}
+
+/// JPEG pixels already include the camera's EV step. Preserve only the
+/// software correction needed to reach the requested exposure.
+#[cfg(any(target_os = "android", test))]
+fn remaining_ev(requested: f32, hardware: f32) -> f32 {
+    if hardware.is_finite() { requested - hardware } else { requested }
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -1559,6 +1688,46 @@ fn frame_crop(image: &RgbaImage, viewport: f32, output: f32, fraction: f32) -> R
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn gallery_keeps_movies_without_thumbnails_and_ignores_unfinished_files() {
+        let files = [
+            ("VIDEO_A.jpg", 8, 2), ("VIDEO_B.mp4", 6, 20), ("VIDEO_A.mp4", 4, 20),
+            ("photo.jpg", 5, 4), ("pending-recording.tmp", 9, 12), ("empty.mp4", 7, 0),
+        ].map(|(name, seconds, len)| {
+            (PathBuf::from(name), UNIX_EPOCH + std::time::Duration::from_secs(seconds), len)
+        });
+        let items = gallery_items(files);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].video, Some(PathBuf::from("VIDEO_B.mp4")));
+        assert!(items[0].path.is_none());
+        assert!(items[1].video.is_none());
+        assert_eq!(items[1].path, Some(PathBuf::from("photo.jpg")));
+        assert_eq!(items[2].video, Some(PathBuf::from("VIDEO_A.mp4")));
+        assert_eq!(items[2].path, Some(PathBuf::from("VIDEO_A.jpg")));
+    }
+
+    #[test]
+    fn gl_preview_preserves_channels_and_reverses_only_rows() {
+        let data = [
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 42, 51, 63, 255,
+        ];
+        let image = preview_from_gl([2, 2], &data);
+        assert_eq!(image.size, [2, 2]);
+        assert_eq!(image.pixels, [
+            Color32::BLUE, Color32::from_rgb(42, 51, 63), Color32::RED, Color32::GREEN,
+        ]);
+    }
+
+    #[test]
+    fn jpeg_exposure_only_adds_the_residual_ev() {
+        for (requested, hardware) in [(1.0, 1.0), (-1.25, -1.0), (2.5, 2.0), (-1.0, 0.0)] {
+            let residual = remaining_ev(requested, hardware);
+            assert!((hardware.exp2() * residual.exp2() - requested.exp2()).abs() < 1e-5);
+        }
+        assert_eq!(remaining_ev(1.5, f32::NAN), 1.5);
+    }
 
     #[test]
     fn bright_chart_is_visible_through_slide_p_and_fisheye() {

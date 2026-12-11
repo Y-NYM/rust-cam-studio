@@ -22,8 +22,8 @@ import java.util.*;
 /** Android API/lifecycle bridge. UI, film parameters and photo processing live in Rust. */
 public final class DazzActivity extends NativeActivity {
     static { System.loadLibrary("dazzcam"); }
-    static native void nativePreview(byte[] pixels, int width, int height);
-    static native void nativePhoto(byte[] jpeg, boolean front);
+    static native void nativePreview(ByteBuffer pixels, int width, int height);
+    static native void nativePhoto(byte[] jpeg, boolean front, float hardwareEv);
     static native void nativePhotoFailed();
     static native void nativeImported(byte[] image);
     static native void nativeError(String message);
@@ -32,10 +32,11 @@ public final class DazzActivity extends NativeActivity {
     static native void nativeBack();
     private HandlerThread cameraThread;
     private Handler cameraHandler;
-    private CameraDevice camera;
-    private CameraCaptureSession session;
+    private volatile CameraDevice camera;
+    private volatile CameraCaptureSession session;
+    private int sessionGeneration;
     private ImageReader jpeg;
-    private CameraCharacteristics characteristics;
+    private volatile CameraCharacteristics characteristics;
     private Surface previewSurface;
     volatile MediaEngine engine;
     volatile boolean resumed, editing, front, recording;
@@ -43,9 +44,20 @@ public final class DazzActivity extends NativeActivity {
     private String shader;
     private boolean filmReady;
     private float[] film = new float[68];
+    // The UI retains the full requested gain, even when switching lenses.
+    // Only the camera thread computes/uses the split for this particular sensor.
+    private Exposure exposure = new Exposure(1, 0, 0, 0);
+    private float photoHardwareEv;
+    private final Runnable applyFilm = this::applyCameraFilm;
     private byte[][] textures = new byte[5][];
-    private float aspect = 0.75f, zoom = 1;
-    private float previewSourceAspect = 0.75f;
+    private volatile float aspect = 0.75f, zoom = 1, fisheye;
+    private Size previewSize;
+    private MeteringRectangle[] tapRegions;
+    private final Runnable resetFocus = this::resumeContinuousFocus;
+    private final Runnable applyZoom = () -> {
+        clearFocus();
+        if (this.flashPhase != 3) updateRepeating();
+    };
     private volatile int flash;
     private int captureSequence, flashPhase;
     private volatile int cameraGeneration;
@@ -114,8 +126,26 @@ public final class DazzActivity extends NativeActivity {
     public void setFilm(float[] values, byte[][] images, float ratio) {
         if(values.length!=68 || images.length!=5)return;
         final float[] nextFilm=values.clone();final byte[][] changes=images.clone();
-        runOnUiThread(()->{film=nextFilm;for(int i=0;i<5;i++)if(changes[i]!=null)textures[i]=changes[i];aspect=ratio;filmReady=true;
-            MediaEngine e=engine;if(e!=null)e.setFilm(film,textures,ratio);else maybeStart();});
+        runOnUiThread(()->{film=nextFilm;for(int i=0;i<5;i++)if(changes[i]!=null)textures[i]=changes[i];aspect=ratio;fisheye=nextFilm[33];filmReady=true;
+            if(engine==null)maybeStart();
+            else {
+                cameraHandler.removeCallbacks(applyFilm);
+                cameraHandler.post(applyFilm);
+            }
+        });
+    }
+    private void applyCameraFilm() {
+        MediaEngine source=engine;
+        if(source==null || characteristics==null)return;
+        float[] uniforms=film.clone();
+        Range<Integer> range=characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+        Rational step=characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+        int oldSteps=exposure.steps;
+        exposure=new Exposure(uniforms[Exposure.GAIN_INDEX],step==null?0:step.floatValue(),
+                range==null?0:range.getLower(),range==null?0:range.getUpper());
+        uniforms[Exposure.GAIN_INDEX]=exposure.residualGain;
+        source.setFilm(uniforms,textures,aspect);
+        if(oldSteps!=exposure.steps && !capturePending)updateRepeating();
     }
     public String cameraStatus() { return state; }
     public String dateStamp() { return new java.text.SimpleDateFormat("yyMMdd",Locale.US).format(new Date()); }
@@ -126,7 +156,7 @@ public final class DazzActivity extends NativeActivity {
         state="Opening camera";
         engine=new MediaEngine(this,shader,film,textures,aspect);engine.start();
     }
-    void surfaceReady(MediaEngine source, Surface surface) { cameraHandler.post(()->{if(source==engine)openCamera(surface);}); }
+    void surfaceReady(MediaEngine source, Surface surface) { cameraHandler.post(()->{if(source==engine)openCamera(source,surface);}); }
     void error(String message) {
         state=message;long now=SystemClock.elapsedRealtime();
         Log.e("DazzCamera",message);
@@ -148,7 +178,18 @@ public final class DazzActivity extends NativeActivity {
         if(screenFlash.getParent() instanceof ViewGroup)((ViewGroup)screenFlash.getParent()).removeView(screenFlash);
         screenFlash=null;WindowManager.LayoutParams attrs=getWindow().getAttributes();attrs.screenBrightness=previousBrightness;getWindow().setAttributes(attrs);
     });}
-    private void openCamera(Surface surface) {
+    private void cameraFailed(MediaEngine source, String message) {
+        runOnUiThread(() -> {
+            if (source != engine) return;
+            stopCamera(); // Allow a tap on the preview to open a fresh session.
+            if (resumed && !editing) error(message);
+        });
+    }
+    private boolean cameraReady() {
+        return session != null && sessionGeneration == cameraGeneration && camera != null
+                && resumed && !editing && engine != null;
+    }
+    private void openCamera(MediaEngine source, Surface surface) {
         if(!resumed || editing)return;
         final int generation=cameraGeneration;
         final boolean photoFront=front;
@@ -157,42 +198,85 @@ public final class DazzActivity extends NativeActivity {
             for(String candidate:manager.getCameraIdList()) {
                 CameraCharacteristics c=manager.getCameraCharacteristics(candidate);
                 Integer facing=c.get(CameraCharacteristics.LENS_FACING);
-                if(facing!=null && facing==(front?CameraCharacteristics.LENS_FACING_FRONT:CameraCharacteristics.LENS_FACING_BACK)){id=candidate;characteristics=c;break;}
+                if(facing!=null && facing==(photoFront?CameraCharacteristics.LENS_FACING_FRONT:CameraCharacteristics.LENS_FACING_BACK)){id=candidate;characteristics=c;break;}
             }
-            if(id==null){error("Selected camera is unavailable");return;}
+            if(id==null){cameraFailed(source,"Selected camera is unavailable");return;}
             StreamConfigurationMap map=characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Size[] sizes=map.getOutputSizes(SurfaceTexture.class);
             Size stream=Arrays.stream(sizes).filter(s->s.getWidth()<=1280 && s.getHeight()<=1280)
                 .min(Comparator.comparingDouble(s->Math.abs((double)s.getWidth()/s.getHeight()-4.0/3.0)*10000+Math.abs(s.getWidth()-1280))).orElse(sizes[0]);
             int rotation=characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
-            previewSourceAspect=rotation%180==0?(float)stream.getWidth()/stream.getHeight():(float)stream.getHeight()/stream.getWidth();
+            previewSize=stream;
             previewSurface=surface;
-            if(engine==null)return;engine.setCameraInfo(stream.getWidth(),stream.getHeight(),rotation,front);
+            if(source!=engine)return;source.setCameraInfo(stream.getWidth(),stream.getHeight(),rotation,photoFront);
+            applyCameraFilm();
             Size photo=Arrays.stream(map.getOutputSizes(ImageFormat.JPEG)).filter(s->(long)s.getWidth()*s.getHeight()<=12000000L)
                 .max(Comparator.comparingLong(s->(long)s.getWidth()*s.getHeight())).orElse(map.getOutputSizes(ImageFormat.JPEG)[0]);
             jpeg=ImageReader.newInstance(photo.getWidth(),photo.getHeight(),ImageFormat.JPEG,2);
             jpeg.setOnImageAvailableListener(reader->{
                 try(Image image=reader.acquireLatestImage()) {
-                    if(image!=null && generation==cameraGeneration && capturePending){ByteBuffer buffer=image.getPlanes()[0].getBuffer();byte[] bytes=new byte[buffer.remaining()];buffer.get(bytes);capturePending=false;flashPhase=0;hideScreenFlash();nativePhoto(bytes,photoFront);}
+                    if(image!=null && generation==cameraGeneration && capturePending && flashPhase==3){
+                        ByteBuffer buffer=image.getPlanes()[0].getBuffer();
+                        byte[] bytes=new byte[buffer.remaining()];
+                        buffer.get(bytes);
+                        capturePending=false;flashPhase=0;hideScreenFlash();
+                        nativePhoto(bytes,photoFront,photoHardwareEv);
+                    }
                 } catch(Exception ex){if(generation==cameraGeneration && capturePending)photoError("Photo read: "+ex.getMessage());}
             },cameraHandler);
             manager.openCamera(id,new CameraDevice.StateCallback(){
                 public void onOpened(CameraDevice device) {
-                    if(!resumed || editing || generation!=cameraGeneration){device.close();return;}camera=device;
+                    if(!resumed || editing || generation!=cameraGeneration || source!=engine){device.close();return;}camera=device;
                     try { device.createCaptureSession(Arrays.asList(previewSurface,jpeg.getSurface()),new CameraCaptureSession.StateCallback(){
-                        public void onConfigured(CameraCaptureSession configured){if(generation!=cameraGeneration || !resumed || editing){configured.close();return;}session=configured;updateRepeating();state="Camera ready";}
-                        public void onConfigureFailed(CameraCaptureSession s){error("Camera session configuration failed");}
-                    },cameraHandler); }catch(Exception ex){error("Camera session: "+ex.getMessage());}
+                        public void onConfigured(CameraCaptureSession configured){
+                            if(generation!=cameraGeneration || source!=engine || device!=camera || !resumed || editing){
+                                configured.close();return;
+                            }
+                            sessionGeneration=generation;
+                            session=configured;
+                            state="Camera ready";
+                            updateRepeating();
+                        }
+                        public void onConfigureFailed(CameraCaptureSession s){cameraFailed(source,"Camera session configuration failed");}
+                    },cameraHandler); }catch(Exception ex){cameraFailed(source,"Camera session: "+ex.getMessage());}
                 }
-                public void onDisconnected(CameraDevice d){d.close();if(generation!=cameraGeneration)return;camera=null;if(resumed)error("Camera disconnected");}
-                public void onError(CameraDevice d,int code){d.close();if(generation!=cameraGeneration)return;camera=null;if(resumed)error("Camera error "+code);}
+                public void onDisconnected(CameraDevice d){d.close();cameraFailed(source,"Camera disconnected");}
+                public void onError(CameraDevice d,int code){d.close();cameraFailed(source,"Camera error "+code);}
             },cameraHandler);
-        }catch(Exception ex){error("Open camera: "+ex.getMessage());}
+        }catch(Exception ex){cameraFailed(source,"Open camera: "+ex.getMessage());}
+    }
+    private int focusMode() {
+        int[] modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+        if (tapRegions != null && contains(modes, CaptureRequest.CONTROL_AF_MODE_AUTO))
+            return CaptureRequest.CONTROL_AF_MODE_AUTO;
+        if (recording && contains(modes, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+            return CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+        if (contains(modes, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
+            return CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+        if (contains(modes, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+            return CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+        if (contains(modes, CaptureRequest.CONTROL_AF_MODE_AUTO)) return CaptureRequest.CONTROL_AF_MODE_AUTO;
+        return CaptureRequest.CONTROL_AF_MODE_OFF;
+    }
+    private Rect zoomCrop() {
+        Rect active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (active == null) return null;
+        float z = Math.max(1, Math.min(zoom, maxZoom()));
+        int dx = (int)(active.width() * (1 - 1/z) / 2);
+        int dy = (int)(active.height() * (1 - 1/z) / 2);
+        // Camera2 metering coordinates start at (0,0) within the active array.
+        return new Rect(dx, dy, active.width() - dx, active.height() - dy);
     }
     private void controls(CaptureRequest.Builder b,boolean still) {
         b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);
-        int[] focusModes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
-        b.set(CaptureRequest.CONTROL_AF_MODE,contains(focusModes,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)?CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE:contains(focusModes,CaptureRequest.CONTROL_AF_MODE_AUTO)?CaptureRequest.CONTROL_AF_MODE_AUTO:CaptureRequest.CONTROL_AF_MODE_OFF);
+        b.set(CaptureRequest.CONTROL_AF_MODE, focusMode());
+        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+        if (tapRegions != null) {
+            Integer af = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+            Integer ae = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            if (af != null && af > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, tapRegions);
+            if (ae != null && ae > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, tapRegions);
+        }
         boolean hasFlash=characteristics!=null && Boolean.TRUE.equals(characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
         int[] aeModes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES);
         int ae=CaptureRequest.CONTROL_AE_MODE_ON;
@@ -201,25 +285,33 @@ public final class DazzActivity extends NativeActivity {
             if(contains(aeModes,wanted))ae=wanted;
         }
         b.set(CaptureRequest.CONTROL_AE_MODE,ae);
+        if(exposure.steps!=0)b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,exposure.steps);
         b.set(CaptureRequest.FLASH_MODE,hasFlash && recording && flash==1?CaptureRequest.FLASH_MODE_TORCH:
             hasFlash && still && flash==1 && ae==CaptureRequest.CONTROL_AE_MODE_ON?CaptureRequest.FLASH_MODE_SINGLE:CaptureRequest.FLASH_MODE_OFF);
-        if(characteristics!=null){
-            Rect active=characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-            Float maximum=characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
-            float z=Math.max(1,Math.min(zoom,maximum==null?1:maximum));
-            if(active!=null){int dx=(int)(active.width()*(1-1/z)/2),dy=(int)(active.height()*(1-1/z)/2);b.set(CaptureRequest.SCALER_CROP_REGION,new Rect(active.left+dx,active.top+dy,active.right-dx,active.bottom-dy));}
-        }
+        Rect crop = zoomCrop();
+        if (crop != null) b.set(CaptureRequest.SCALER_CROP_REGION, crop);
     }
     private static boolean contains(int[] values,int wanted){if(values!=null)for(int value:values)if(value==wanted)return true;return false;}
-    public float maxZoom(){Float max=characteristics==null?null:characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);return max==null?1:max;}
+    public float maxZoom(){
+        CameraCharacteristics c=characteristics;
+        Float max=c==null?null:c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+        return max==null?1:max;
+    }
+    private CaptureRequest.Builder previewRequest() throws CameraAccessException {
+        CaptureRequest.Builder b = camera.createCaptureRequest(recording
+                ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
+        b.addTarget(previewSurface);
+        controls(b,false);
+        return b;
+    }
     void updateRepeating() {
-        if(camera==null || session==null || previewSurface==null)return;
-        try {CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);b.addTarget(previewSurface);controls(b,false);session.setRepeatingRequest(b.build(),exposureCallback,cameraHandler);}
+        if(!cameraReady())return;
+        try {session.setRepeatingRequest(previewRequest().build(),exposureCallback,cameraHandler);}
         catch(Exception ex){if(resumed)error("Camera preview: "+ex.getMessage());}
     }
     private final CameraCaptureSession.CaptureCallback exposureCallback=new CameraCaptureSession.CaptureCallback(){
         @Override public void onCaptureCompleted(CameraCaptureSession active,CaptureRequest request,TotalCaptureResult result){
-            if(active!=session)return;
+            if(active!=session || !cameraReady())return;
             lastAeState=result.get(CaptureResult.CONTROL_AE_STATE);
             if(!capturePending || flashPhase!=2)return;
             Integer ae=lastAeState;
@@ -227,54 +319,62 @@ public final class DazzActivity extends NativeActivity {
         }
     };
     public void setFlash(int value){flash=Math.max(0,Math.min(2,value));cameraHandler.post(this::updateRepeating);}
-    public void setZoom(float value){zoom=value;cameraHandler.post(this::updateRepeating);}
-    public void focus(){cameraHandler.post(()->{
-        if(camera==null || session==null)return;
-        if(!contains(characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES),CaptureRequest.CONTROL_AF_MODE_AUTO))return;
-        try {CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);b.addTarget(previewSurface);controls(b,false);b.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_AUTO);b.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_START);session.capture(b.build(),null,cameraHandler);cameraHandler.postDelayed(this::updateRepeating,1800);}
-        catch(Exception ex){error("Focus: "+ex.getMessage());}
-    });}
+    public void setZoom(float value) {
+        if (!Float.isFinite(value) || zoom == value) return;
+        zoom = value;
+        cameraHandler.removeCallbacks(applyZoom);
+        cameraHandler.post(applyZoom);
+    }
+    private void clearFocus() {
+        cameraHandler.removeCallbacks(resetFocus);
+        tapRegions = null;
+    }
+    private void resumeContinuousFocus() {
+        if (tapRegions == null || !cameraReady()) return;
+        // Don't change the lens or meter during an in-flight flash/shot.
+        if (capturePending) {
+            cameraHandler.postDelayed(resetFocus, 250);
+            return;
+        }
+        clearFocus();
+        updateRepeating();
+    }
+    public void focus() { focusAt(0.5f, 0.5f); }
     /** Tap-to-focus at display-normalised coordinates (0..1, top-left). */
     public void focusAt(float u, float v) {
-        cameraHandler.post(()->{
-            if(camera==null || session==null || characteristics==null)return;
+        if (engine == null) {
+            if (resumed && !editing) requestCamera();
+            return;
+        }
+        final int generation = cameraGeneration;
+        cameraHandler.post(() -> {
+            if (!cameraReady() || generation != cameraGeneration || capturePending) return;
             try {
-                int rotation=characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                // Undo the preview's aspect crop and display mirror before rotation.
-                float pu=Math.max(0f,Math.min(1f,u)), pv=Math.max(0f,Math.min(1f,v));
-                if(aspect>previewSourceAspect) pv=(pv-0.5f)*previewSourceAspect/aspect+0.5f;
-                else pu=(pu-0.5f)*aspect/previewSourceAspect+0.5f;
-                if(front)pu=1f-pu;
-                float sx=pu, sy=pv;
-                switch(((rotation%360)+360)%360){
-                    case 90: sx=pv; sy=1f-pu; break;
-                    case 180: sx=1f-pu; sy=1f-pv; break;
-                    case 270: sx=1f-pv; sy=pu; break;
-                    default: break;
+                Rect crop = zoomCrop();
+                if (crop == null) return;
+                int rotation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                FocusArea area = FocusArea.fromTap(u, v, aspect, fisheye,
+                        previewSize.getWidth(), previewSize.getHeight(), rotation, front,
+                        crop.left, crop.top, crop.width(), crop.height());
+                clearFocus();
+                tapRegions = new MeteringRectangle[]{new MeteringRectangle(area.left, area.top,
+                        area.size, area.size, MeteringRectangle.METERING_WEIGHT_MAX)};
+                CaptureRequest.Builder b = previewRequest();
+                // AUTO must remain selected while the lens scans. Only the one-shot
+                // requests carry a trigger, and AE precapture is reserved for flash.
+                session.setRepeatingRequest(b.build(), exposureCallback, cameraHandler);
+                if (focusMode() == CaptureRequest.CONTROL_AF_MODE_AUTO) {
+                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+                    session.capture(b.build(), null, cameraHandler);
+                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+                    session.capture(b.build(), null, cameraHandler);
                 }
-                Rect active=characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-                if(active==null)return;
-                float z=Math.max(1f,Math.min(zoom,maxZoom()));
-                int cw=Math.max(1,(int)(active.width()/z)),ch=Math.max(1,(int)(active.height()/z));
-                int size=Math.max(1,Math.min(cw,ch)/8);
-                int cx=Math.round(sx*cw),cy=Math.round(sy*ch);
-                int left=active.left+(active.width()-cw)/2+Math.max(0,Math.min(cw-size,cx-size/2));
-                int top=active.top+(active.height()-ch)/2+Math.max(0,Math.min(ch-size,cy-size/2));
-                MeteringRectangle area=new MeteringRectangle(left,top,size,size,MeteringRectangle.METERING_WEIGHT_MAX);
-                CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-                b.addTarget(previewSurface);controls(b,false);
-                Integer afRegions=characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
-                Integer aeRegions=characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
-                if(afRegions!=null&&afRegions>0)b.set(CaptureRequest.CONTROL_AF_REGIONS,new MeteringRectangle[]{area});
-                if(aeRegions!=null&&aeRegions>0)b.set(CaptureRequest.CONTROL_AE_REGIONS,new MeteringRectangle[]{area});
-                if(contains(characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES),CaptureRequest.CONTROL_AF_MODE_AUTO)){
-                    b.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_AUTO);
-                    b.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_START);
-                }
-                b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
-                session.capture(b.build(),null,cameraHandler);
-                cameraHandler.postDelayed(this::updateRepeating,1800);
-            } catch(Exception ex){error("Focus: "+ex.getMessage());}
+                cameraHandler.postDelayed(resetFocus, 3000);
+            } catch(Exception ex) {
+                clearFocus();
+                updateRepeating();
+                if (cameraReady()) error("Focus: "+ex.getMessage());
+            }
         });
     }
     public float levelRoll(){return roll;}
@@ -310,10 +410,12 @@ public final class DazzActivity extends NativeActivity {
         }catch(CameraAccessException ex){error("Switch camera: "+ex.getMessage());return false;}
         runOnUiThread(()->{if(recording || capturePending)return;front=next;zoom=1;stopCamera();maybeStart();});return true;
     }
-    public boolean takePhoto(){
-        if(camera==null || session==null || jpeg==null || capturePending){error("Camera is not ready");return false;}
+    public synchronized boolean takePhoto(){
+        if(!cameraReady() || jpeg==null || capturePending || recording){error("Camera is not ready");return false;}
+        final int generation=cameraGeneration;
         capturePending=true;
         cameraHandler.post(()->{
+            if(generation!=cameraGeneration || !cameraReady() || !capturePending)return;
             final int sequence=++captureSequence;
             cameraHandler.postDelayed(()->{if(sequence==captureSequence && capturePending)photoError("Photo timed out - try again");},8000);
             boolean hardware=characteristics!=null && Boolean.TRUE.equals(characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
@@ -344,6 +446,7 @@ public final class DazzActivity extends NativeActivity {
         try {
             CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
             b.addTarget(jpeg.getSurface());controls(b,true);
+            photoHardwareEv=exposure.hardwareEv;
             b.set(CaptureRequest.JPEG_ORIENTATION,characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION));b.set(CaptureRequest.JPEG_QUALITY,(byte)95);
             session.stopRepeating();
             session.capture(b.build(),new CameraCaptureSession.CaptureCallback(){
@@ -352,14 +455,34 @@ public final class DazzActivity extends NativeActivity {
             },cameraHandler);
         }catch(Exception ex){photoError("Take photo: "+ex.getMessage());}
     }
-    public boolean toggleVideo(){MediaEngine e=engine;if(e==null || camera==null){error("Camera is not ready");return false;}e.toggleVideo();return true;}
-    void recordingChanged(boolean value){recording=value;nativeRecording(value);cameraHandler.post(this::updateRepeating);}
-    private void stopCamera(){
+    private MediaEngine recordingOwner;
+    private boolean recordingPending;
+    public synchronized boolean toggleVideo(){
+        MediaEngine e=engine;
+        if(!cameraReady() || capturePending || recordingPending || (recording && recordingOwner!=e)){
+            error("Camera is not ready");return false;
+        }
+        recordingOwner=e;
+        recordingPending=e.toggleVideo();
+        if(!recordingPending)recordingOwner=null;
+        return recordingPending;
+    }
+    synchronized void recordingChanged(MediaEngine source,boolean value){
+        if(source!=recordingOwner)return;
+        recording=value;
+        recordingPending=false;
+        if(!value)recordingOwner=null;
+        nativeRecording(value);
+        cameraHandler.post(this::updateRepeating);
+    }
+    private synchronized void stopCamera(){
         cameraGeneration++;hideScreenFlash();
         if(capturePending){capturePending=false;nativePhotoFailed();}
         MediaEngine old=engine;engine=null;
         if(cameraHandler!=null)cameraHandler.post(()->{
-            captureSequence++;flashPhase=0;
+            captureSequence++;flashPhase=0;lastAeState=null;
+            clearFocus();
+            previewSurface=null;previewSize=null;characteristics=null;
             if(session!=null){session.close();session=null;}if(camera!=null){camera.close();camera=null;}if(jpeg!=null){jpeg.close();jpeg=null;}
             if(old!=null)old.shutdown();
         });

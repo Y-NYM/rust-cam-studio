@@ -55,8 +55,8 @@ impl DazzApp {
         if self.grid {for i in 1..3{let t=i as f32/3.0;p.line_segment([pos2(vf.left()+vf.width()*t,vf.top()),pos2(vf.left()+vf.width()*t,vf.bottom())],Stroke::new(s,Color32::from_white_alpha(80)));p.line_segment([pos2(vf.left(),vf.top()+vf.height()*t),pos2(vf.right(),vf.top()+vf.height()*t)],Stroke::new(s,Color32::from_white_alpha(80)));}}
         if let Some(tex)=&self.dexp_tex {p.image(tex.id(),vf,Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)),Color32::from_white_alpha(80));}
         if self.level_on {let angle=self.level_roll.to_radians();let arm=vec2(angle.cos(),angle.sin())*45.0*s;p.line_segment([vf.center()-arm,vf.center()+arm],Stroke::new(1.5*s,if self.level_roll.abs()<2.0{Color32::LIGHT_GREEN}else{WHITE}));}
-        if let Some((point,until))=self.focus_mark {if now<until{p.circle_stroke(point,22.0*s,Stroke::new(s,WHITE));ctx.request_repaint();}}
-        if now<self.flash_big_until{self.reference_icon(p,"ui/icon_flash_on.png",Rect::from_center_size(vf.center(),vec2(70.0*s,120.0*s)),WHITE);ctx.request_repaint();}
+        if let Some((point,until))=self.focus_mark {if now<until{p.circle_stroke(point,22.0*s,Stroke::new(s,WHITE));ctx.request_repaint_after_secs((until-now) as f32);}}
+        if now<self.flash_big_until{self.reference_icon(p,"ui/icon_flash_on.png",Rect::from_center_size(vf.center(),vec2(70.0*s,120.0*s)),WHITE);ctx.request_repaint_after_secs((self.flash_big_until-now) as f32);}
         let cy=vf.bottom()-28.0*s;
         let focal=self.focal_mm;
         for (idx,(dx,width)) in [(-49.0,32.0),(-10.0,32.0),(40.0,54.0)].iter().enumerate(){
@@ -69,11 +69,29 @@ impl DazzApp {
             if enabled&&!self.recording&&ui.interact(r,Id::unique(("ref-pill",idx)),Sense::click()).clicked(){self.panel=if self.panel==target{Panel::None}else{target};if target==Panel::Focal{self.refresh_lens_info();}}
         }
         let hit=Rect::from_min_max(vf.min+vec2(0.0,48.0*s), pos2(vf.right(),cy-20.0*s));
-        if enabled&&self.panel!=Panel::Menu{let response=ui.interact(hit,Id::unique("ref-focus"),Sense::click());if response.clicked(){if let Some(point)=response.interact_pointer_pos(){self.focus_mark=Some((point,now+1.4));
-            #[cfg(target_os="android")] {if self.live{android::call("requestCamera");android::focus_at((point.x-vf.left())/vf.width(),(point.y-vf.top())/vf.height());}}
+        if enabled&&self.live&&self.panel!=Panel::Menu{let response=ui.interact(hit,Id::unique("ref-focus"),Sense::click());if response.clicked() && self.pinch_mm.is_none(){if let Some(point)=response.interact_pointer_pos(){self.focus_mark=Some((point,now+1.4));
+            #[cfg(target_os="android")] {
+                if self.preview.is_none() { android::call("requestCamera"); }
+                else { android::focus_at((point.x-vf.left())/vf.width(),(point.y-vf.top())/vf.height()); }
+            }
         }}}
         #[cfg(target_os="android")]
-        if enabled&&self.live {let delta=ctx.input(|i|i.multi_touch().map(|m|m.zoom_delta).unwrap_or(1.0));if(delta-1.0).abs()>0.001{self.focal_mm=(self.focal_mm as f32*delta).round().clamp(13.0,200.0)as u32;self.update_zoom_from_focal();self.save_settings();}}
+        if let Some(touch) = ctx.multi_touch().filter(|_| enabled && self.live) {
+            // Accumulate small movements instead of rounding each delta to
+            // whole millimetres (which made slow pinches feel unresponsive).
+            let base = self.lens_info.base_equiv.max(1.0);
+            let lo = (base * self.lens_info.min_zoom).clamp(10.0, 200.0);
+            let hi = (base * self.lens_info.max_zoom).clamp(lo, 200.0);
+            let mm = (self.pinch_mm.unwrap_or(self.focal_mm as f32) * touch.zoom_delta).clamp(lo, hi);
+            self.pinch_mm = Some(mm);
+            if mm.round() as u32 != self.focal_mm {
+                self.focal_mm = mm.round() as u32;
+                self.update_zoom_from_focal();
+                self.settings_save_at = Some(now + 0.25);
+            }
+        } else if !ctx.input(|i| i.pointer.any_down()) {
+            self.pinch_mm = None;
+        }
         let toolbar_y=bottom-153.0*s;
         let names=["icon_importphoto",if self.dexp_on{"icon_doubleexpo_on"}else{"icon_doubleexpo_off"},"icon_timer",if self.flash_mode==0{"icon_flash_off"}else{"icon_flash_on"},"icon_switchcamera"];
         if matches!(self.panel,Panel::None|Panel::Menu){
@@ -84,7 +102,7 @@ impl DazzApp {
                 1=>{if self.mode!=0{self.toast("Choose a photo camera for double exposure",now);}else if self.dexp_on{self.clear_dexp();}else{self.dexp_on=true;self.toast("Please take or import 2 photos",now);}}
                 2=>{self.panel=Panel::Timer;}
                 3=>{self.flash_mode=(self.flash_mode+1)%3;self.flash_big_until=now+0.4;#[cfg(target_os="android")]android::flash(self.flash_mode);self.toast(["FLASH OFF","FLASH ON","FLASH AUTO"][self.flash_mode as usize],now);}
-                _=>{if !self.live {self.return_to_camera();}else{#[cfg(target_os="android")]if android::request("flipCamera"){self.zoom=1.0;self.preview=None;}}}
+                _=>{if !self.live {self.return_to_camera();}else{#[cfg(target_os="android")]if android::request("flipCamera"){self.zoom=1.0;self.preview=None;self.focus_mark=None;let _=android::frame();}}}
             }}
             if i==2&&self.timer_secs>0 {p.text(c+vec2(12.0*s,12.0*s),Align2::CENTER_CENTER,self.timer_secs.to_string(),FontId::proportional(10.0*s),WHITE);}
             if i==1&&self.mode==2{p.circle_filled(c+vec2(14.0*s,13.0*s),3.0*s,WHITE);}
