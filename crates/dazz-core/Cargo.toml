@@ -1,0 +1,8 @@
+[package]
+name = "dazz-core"
+version = "0.1.0"
+edition = "2021"
+description = "Film simulation / image pipeline recovered from the Dazz Cam 2.18 asset set"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
